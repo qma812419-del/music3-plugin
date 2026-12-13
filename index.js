@@ -164,8 +164,25 @@ function qqTrack(item) {
 const knownTracks = new Map();
 
 function rememberTracks(tracks) {
+  const index = stored("trackIndex", {});
+  let changed = false;
   for (const track of tracks || []) {
-    if (track && track.id) knownTracks.set(track.id, track);
+    if (!track || !track.id) continue;
+    knownTracks.set(track.id, track);
+    index[track.id] = {
+      id: track.id,
+      name: track.name,
+      artists: track.artists,
+      album: track.album,
+      duration: track.duration,
+    };
+    changed = true;
+  }
+  if (changed) {
+    // 只保留最近 400 条，避免无限膨胀
+    const keys = Object.keys(index);
+    if (keys.length > 400) for (const key of keys.slice(0, keys.length - 400)) delete index[key];
+    keep("trackIndex", index);
   }
 }
 
@@ -174,7 +191,9 @@ function trackBy(id) {
   const liked = stored("likedTracks", {});
   if (liked && liked[id]) return liked[id];
   const history = stored("historyTracks", {});
-  return (history && history[id]) || null;
+  if (history && history[id]) return history[id];
+  const index = stored("trackIndex", {});
+  return (index && index[id]) || null;
 }
 
 
@@ -421,16 +440,30 @@ async function chartTracks(chartId) {
 }
 
 async function wySearch(term, offset, light) {
-  const url =
-    BASE +
-    "/api/search/get/web?s=" +
-    encodeURIComponent(term) +
-    "&type=1&offset=" +
-    Number(offset || 0) +
-    "&limit=" +
-    PAGE_SIZE;
-  const data = await wyJson(url);
-  const songs = (data && data.result && data.result.songs) || [];
+  const enc = encodeURIComponent(term);
+  const start = Number(offset || 0);
+  const cacheKey = "wySearch:" + enc + ":" + start;
+  const cached = stored(cacheKey, null);
+  if (cached && Date.now() - cached.at < 2 * 60 * 1000) return cached.tracks;
+
+  // 网易云对高频请求会返回 405「操作频繁」，三个入口轮流兜底
+  const endpoints = [
+    BASE + "/api/search/get/web?s=" + enc + "&type=1&offset=" + start + "&limit=" + PAGE_SIZE,
+    BASE + "/api/search/get?s=" + enc + "&type=1&offset=" + start + "&limit=" + PAGE_SIZE,
+    BASE + "/api/cloudsearch/pc?s=" + enc + "&type=1&offset=" + start + "&limit=" + PAGE_SIZE,
+  ];
+  let songs = [];
+  let lastError = null;
+  for (const url of endpoints) {
+    try {
+      const data = await wyJson(url);
+      songs = (data && data.result && data.result.songs) || [];
+      if (songs.length) break;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!songs.length && lastError) throw lastError;
   const tracks = songs.map(wyTrack).filter((track) => track.name);
   if (tracks.length && !light) {
     // 搜索接口不带封面，按 id 批量查一次详情补上
@@ -453,6 +486,7 @@ async function wySearch(term, offset, light) {
       // 补封面失败不影响搜索
     }
   }
+  if (tracks.length) keep(cacheKey, { tracks, at: Date.now() });
   return tracks;
 }
 
@@ -748,49 +782,46 @@ function normalizeName(name) {
     .trim();
 }
 
-const VARIANT_WORDS = /(dj|remix|live|现场|伴奏|纯音乐|钢琴|吉他|cover|翻唱|八音盒|铃声|片段|铃声版)/i;
+const BAD_VARIANT = /(伴奏|铃声|片段|dj|remix|慢摇|喊麦)/i;
+const LIVE_VARIANT = /(live|现场|演唱会|unplugged)/i;
 
-function pickMatch(list, track, excludeId) {
-  if (!list || !list.length) return null;
+function rankMatches(list, track, excludeId) {
+  if (!list || !list.length) return [];
   const name = normalizeName(track.name);
-  const artists = track.artists.map((item) => normalizeName(item.name)).filter(Boolean);
-  let best = null;
-  let bestScore = -1;
+  const targetArtists = track.artists.map((item) => normalizeName(item.name)).filter(Boolean);
+  const scored = [];
   for (const item of list) {
     if (excludeId && item.id === excludeId) continue;
     const itemName = normalizeName(item.name);
     if (!itemName || !name) continue;
+
+    // 歌名：完全一致 40 分，前后缀一致 25 分
+    let score;
+    if (itemName === name) score = 40;
+    else if (itemName.startsWith(name) || name.startsWith(itemName) || itemName.includes(name)) score = 25;
+    else continue;
+
+    // 同一歌手 +25（不同歌手的翻唱只在时长很接近时才可能过线）
     const itemArtists = item.artists.map((a) => normalizeName(a.name)).join("");
-    const artistMatch = artists.some((a) => a && itemArtists && (itemArtists.includes(a) || a.includes(itemArtists)));
-    if (!artistMatch) continue;
+    const sameArtist =
+      !!itemArtists && targetArtists.some((a) => a && (itemArtists.includes(a) || a.includes(itemArtists)));
+    if (sameArtist) score += 25;
 
-    let nameScore = 0;
-    if (itemName === name) nameScore = 3;
-    else if (itemName.startsWith(name) || name.startsWith(itemName)) nameScore = 2;
-    else if (itemName.includes(name) || name.includes(itemName)) nameScore = 1;
-    if (!nameScore) continue;
+    const label = String(item.name || "");
+    if (BAD_VARIANT.test(label)) score -= 35;
+    else if (LIVE_VARIANT.test(label)) score -= 8; // Live 可以接受，排在录音室版后面
 
-    // 同名的 DJ / Live / 伴奏 等变体降权，尽量给原版
-    if (VARIANT_WORDS.test(String(item.name))) nameScore -= 3;
-
-    let score = nameScore * 10 + 5;
-    if (track.duration > 60000) {
-      if (!item.duration) {
-        score -= 3;
-      } else {
-        const diff = Math.abs(track.duration - item.duration) / 1000;
-        if (diff <= 10) score += 6;
-        else if (diff <= 30) score += 3;
-        else if (diff <= 60) score -= 3;
-        else score -= 20; // 时长差太多，多半是铃声/片段，直接出局
-      }
+    if (track.duration > 60000 && item.duration > 0) {
+      const diff = Math.abs(track.duration - item.duration) / 1000;
+      if (diff <= 15) score += 10;
+      else if (diff <= 45) score += 4;
+      else if (diff > 90) score -= 25;
     }
-    if (score > bestScore) {
-      bestScore = score;
-      best = item;
-    }
+
+    if (score >= 45) scored.push({ item, score });
   }
-  return bestScore >= 20 ? best : null;
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map((entry) => entry.item);
 }
 
 async function searchBySource(source, term) {
@@ -805,22 +836,21 @@ async function streamElsewhere(except, track, quality) {
   if (!term) return null;
   const sources = ["qq", "kg", "wy"];
   const failedId = track.id;
-  // 并行搜索（同源再搜一次是为了找同名的其他版本），缩短等待
   const found = await Promise.all(
     sources.map(async (source) => {
       try {
         const list = source === "wy" ? await wySearch(term, 0, true) : await searchBySource(source, term);
-        return { source, hit: pickMatch(list, track, failedId) };
+        return rankMatches(list, track, failedId).slice(0, 3).map((hit) => ({ source, hit }));
       } catch (error) {
-        return null;
+        return [];
       }
     }),
   );
-  const usable = found.filter((item) => item && item.hit);
-  if (!usable.length) return null;
-  // 多个候选并行试流，取最快成功的那个
-  const attempts = usable.map((item) =>
-    streamFrom(item.source, String(item.hit.id).slice(item.source.length + 1), quality, true).catch(() => null),
+  const candidates = found.flat();
+  if (!candidates.length) return null;
+  // 所有候选并行试流（最多 6 个），谁先成功用谁
+  const attempts = candidates.slice(0, 6).map((entry) =>
+    streamFrom(entry.source, String(entry.hit.id).slice(entry.source.length + 1), quality, true).catch(() => null),
   );
   const results = await Promise.all(attempts);
   for (const result of results) if (result && result.url) return result;
