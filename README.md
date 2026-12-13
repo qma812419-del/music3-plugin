@@ -22,7 +22,7 @@
 松果 SONG → 设置 → 插件管理 → 从 GitHub 安装 → 填本仓库地址：
 
 ```
-https://github.com/qma812419-del/-
+https://github.com/qma812419-del/music3-plugin
 ```
 
 以后仓库打新 tag，插件列表里可以更新，不用再手动传 ZIP。
