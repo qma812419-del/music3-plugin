@@ -748,6 +748,8 @@ function normalizeName(name) {
     .trim();
 }
 
+const VARIANT_WORDS = /(dj|remix|live|现场|伴奏|纯音乐|钢琴|吉他|cover|翻唱|八音盒|铃声|片段|铃声版)/i;
+
 function pickMatch(list, track) {
   if (!list || !list.length) return null;
   const name = normalizeName(track.name);
@@ -756,16 +758,33 @@ function pickMatch(list, track) {
   let bestScore = -1;
   for (const item of list) {
     const itemName = normalizeName(item.name);
-    if (!itemName || itemName !== name) continue;
+    if (!itemName || !name) continue;
     const itemArtists = item.artists.map((a) => normalizeName(a.name)).join("");
-    let score = 1;
-    if (artists.some((a) => a && (itemArtists.includes(a) || a.includes(itemArtists)))) score = 3;
+    const artistMatch = artists.some((a) => a && itemArtists && (itemArtists.includes(a) || a.includes(itemArtists)));
+    if (!artistMatch) continue;
+
+    let nameScore = 0;
+    if (itemName === name) nameScore = 3;
+    else if (itemName.startsWith(name) || name.startsWith(itemName)) nameScore = 2;
+    else if (itemName.includes(name) || name.includes(itemName)) nameScore = 1;
+    if (!nameScore) continue;
+
+    // 同名的 DJ / Live / 伴奏 等变体降权，尽量给原版
+    if (VARIANT_WORDS.test(String(item.name))) nameScore -= 3;
+
+    let score = nameScore * 10 + 5;
+    if (track.duration > 0 && item.duration > 0) {
+      const diff = Math.abs(track.duration - item.duration) / 1000;
+      if (diff <= 10) score += 4;
+      else if (diff <= 30) score += 1;
+      else score -= 2;
+    }
     if (score > bestScore) {
-      best = item;
       bestScore = score;
+      best = item;
     }
   }
-  return bestScore >= 3 ? best : null;
+  return bestScore >= 20 ? best : null;
 }
 
 async function searchBySource(source, term) {
@@ -810,7 +829,7 @@ export async function stream({ id, quality }) {
     if (error && error.code && error.code !== "unavailable") throw error;
     const fallback = await streamElsewhere(parsed.source, trackBy(id) || knownTracks.get(id), quality);
     if (fallback) return fallback;
-    throw fail("unavailable", "这首歌只有会员或试听版本，换个版本或换首歌试试");
+    throw fail("unavailable", "这首歌只有会员或试听版本，点列表里其他版本（翻唱 / Live）试试");
   }
 }
 
