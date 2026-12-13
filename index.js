@@ -668,6 +668,8 @@ async function wyStream(songId, quality) {
       const first = data && data.data && data.data[0];
       const url = first && first.url ? String(first.url) : "";
       if (url) {
+        // 会员曲目只下发 30 秒试听，freeTrialInfo 非空就是这个情况，交给上层换源
+        if (first.freeTrialInfo) throw fail("unavailable", "网易云只提供试听片段");
         return {
           url: url.replace(/^http:\/\//i, "https://"),
           type: "mp3",
@@ -680,11 +682,7 @@ async function wyStream(songId, quality) {
       // 换码率再试
     }
   }
-  return {
-    url: BASE + "/song/media/outer/url?id=" + encodeURIComponent(songId),
-    type: "mp3",
-    headers: { referer: BASE + "/" },
-  };
+  throw fail("unavailable", "网易云这首歌没有可播地址");
 }
 
 async function qqStream(mid) {
@@ -734,12 +732,75 @@ async function qqStream(mid) {
   return { url, type, headers: { referer: "https://y.qq.com/" }, size };
 }
 
+async function streamFrom(source, id, quality) {
+  if (source === "qq") return qqStream(id);
+  if (source === "kg") return kgStream(id);
+  return wyStream(id, quality);
+}
+
+function normalizeName(name) {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/[（(].*?[）)]/g, "")
+    .replace(/[\s·\-—_/]/g, "")
+    .trim();
+}
+
+function pickMatch(list, track) {
+  if (!list || !list.length) return null;
+  const name = normalizeName(track.name);
+  const artists = track.artists.map((item) => normalizeName(item.name)).filter(Boolean);
+  let best = null;
+  let bestScore = -1;
+  for (const item of list) {
+    const itemName = normalizeName(item.name);
+    if (!itemName || itemName !== name) continue;
+    const itemArtists = item.artists.map((a) => normalizeName(a.name)).join("");
+    let score = 1;
+    if (artists.some((a) => a && (itemArtists.includes(a) || a.includes(itemArtists)))) score = 3;
+    if (score > bestScore) {
+      best = item;
+      bestScore = score;
+    }
+  }
+  return bestScore >= 3 ? best : null;
+}
+
+async function searchBySource(source, term) {
+  if (source === "qq") return qqSearch(term, 0);
+  if (source === "kg") return kgSearch(term, 0);
+  return wySearch(term, 0);
+}
+
+async function streamElsewhere(except, track, quality) {
+  if (!track) return null;
+  const term = (track.name + " " + track.artists.map((item) => item.name).join(" ")).trim();
+  if (!term) return null;
+  for (const source of ["wy", "qq", "kg"]) {
+    if (source === except) continue;
+    try {
+      const list = await searchBySource(source, term);
+      const hit = pickMatch(list, track);
+      if (!hit) continue;
+      return await streamFrom(source, String(hit.id).slice(source.length + 1), quality);
+    } catch (error) {
+      // 换下一个源
+    }
+  }
+  return null;
+}
+
 export async function stream({ id, quality }) {
   const parsed = splitId(id);
   if (!parsed.id) throw fail("unavailable", "这首歌没有可用的播放地址");
-  if (parsed.source === "qq") return qqStream(parsed.id);
-  if (parsed.source === "kg") return kgStream(parsed.id);
-  return wyStream(parsed.id, quality);
+  try {
+    return await streamFrom(parsed.source, parsed.id, quality);
+  } catch (error) {
+    if (error && error.code && error.code !== "unavailable") throw error;
+    const fallback = await streamElsewhere(parsed.source, trackBy(id) || knownTracks.get(id), quality);
+    if (fallback) return fallback;
+    throw fail("unavailable", "这首歌只有会员或试听版本，换个版本或换首歌试试");
+  }
 }
 
 export function like({ id, on }) {
