@@ -1,0 +1,18 @@
+name: selfcheck
+
+on:
+  schedule:
+    - cron: "0 1 * * 1" # 每周一 09:00（北京时间）
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run source self-check
+        run: node scripts/selfcheck.mjs
