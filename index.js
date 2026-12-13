@@ -685,7 +685,7 @@ async function wyStream(songId, quality) {
   throw fail("unavailable", "网易云这首歌没有可播地址");
 }
 
-async function qqStream(mid) {
+async function qqStream(mid, fast) {
   const body = {
     req_0: {
       module: "vkey.GetVkeyServer",
@@ -721,19 +721,21 @@ async function qqStream(mid) {
   if (/\.mp3(\?|$)/i.test(purl)) type = "mp3";
   else if (/\.flac(\?|$)/i.test(purl)) type = "flac";
   let size;
-  try {
-    const probe = await fetch(url, { headers: { "user-agent": UA, referer: "https://y.qq.com/", range: "bytes=0-0" } });
-    const range = probe.headers.get("content-range") || "";
-    const total = range.split("/")[1];
-    if (total && !isNaN(Number(total))) size = Number(total);
-  } catch (error) {
-    // 拿不到大小也不影响播放
+  if (!fast) {
+    try {
+      const probe = await fetch(url, { headers: { "user-agent": UA, referer: "https://y.qq.com/", range: "bytes=0-0" } });
+      const range = probe.headers.get("content-range") || "";
+      const total = range.split("/")[1];
+      if (total && !isNaN(Number(total))) size = Number(total);
+    } catch (error) {
+      // 拿不到大小也不影响播放
+    }
   }
   return { url, type, headers: { referer: "https://y.qq.com/" }, size };
 }
 
-async function streamFrom(source, id, quality) {
-  if (source === "qq") return qqStream(id);
+async function streamFrom(source, id, quality, fast) {
+  if (source === "qq") return qqStream(id, fast);
   if (source === "kg") return kgStream(id);
   return wyStream(id, quality);
 }
@@ -776,13 +778,22 @@ async function streamElsewhere(except, track, quality) {
   if (!track) return null;
   const term = (track.name + " " + track.artists.map((item) => item.name).join(" ")).trim();
   if (!term) return null;
-  for (const source of ["wy", "qq", "kg"]) {
-    if (source === except) continue;
+  const sources = ["qq", "kg", "wy"].filter((source) => source !== except);
+  // 并行搜索，缩短等待
+  const found = await Promise.all(
+    sources.map(async (source) => {
+      try {
+        const list = await searchBySource(source, term);
+        return { source, hit: pickMatch(list, track) };
+      } catch (error) {
+        return null;
+      }
+    }),
+  );
+  for (const item of found) {
+    if (!item || !item.hit) continue;
     try {
-      const list = await searchBySource(source, term);
-      const hit = pickMatch(list, track);
-      if (!hit) continue;
-      return await streamFrom(source, String(hit.id).slice(source.length + 1), quality);
+      return await streamFrom(item.source, String(item.hit.id).slice(item.source.length + 1), quality, true);
     } catch (error) {
       // 换下一个源
     }
