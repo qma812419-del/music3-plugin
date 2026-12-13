@@ -1,0 +1,47 @@
+{
+  "id": "music3",
+  "name": "网易云 + QQ + 酷狗",
+  "version": "1.1.0",
+  "minAppVersion": "0.1.20",
+  "main": "index.js",
+  "playback": "stream",
+  "permissions": {
+    "network": [
+      "*.126.net",
+      "*.gtimg.cn",
+      "*.kgcdn.net",
+      "*.kugou.com",
+      "*.music.126.net",
+      "*.qpic.cn",
+      "*.qqmusic.qq.com",
+      "api.vkeys.cn",
+      "c.y.qq.com",
+      "dl.stream.qqmusic.qq.com",
+      "imge.kugou.com",
+      "krcs.kugou.com",
+      "lyrics.kugou.com",
+      "music.163.com",
+      "p1.music.126.net",
+      "p2.music.126.net",
+      "songsearch.kugou.com",
+      "trackercdn.kugou.com",
+      "trackercdnbj.kugou.com",
+      "u.y.qq.com",
+      "y.qq.com"
+    ]
+  },
+  "navigation": [
+    {
+      "builtin": "home"
+    },
+    {
+      "title": "榜单",
+      "page": "charts",
+      "icon": "chart"
+    },
+    {
+      "builtin": "liked",
+      "title": "我喜欢"
+    }
+  ]
+}
