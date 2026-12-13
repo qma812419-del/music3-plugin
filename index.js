@@ -420,7 +420,7 @@ async function chartTracks(chartId) {
   };
 }
 
-async function wySearch(term, offset) {
+async function wySearch(term, offset, light) {
   const url =
     BASE +
     "/api/search/get/web?s=" +
@@ -432,7 +432,7 @@ async function wySearch(term, offset) {
   const data = await wyJson(url);
   const songs = (data && data.result && data.result.songs) || [];
   const tracks = songs.map(wyTrack).filter((track) => track.name);
-  if (tracks.length) {
+  if (tracks.length && !light) {
     // 搜索接口不带封面，按 id 批量查一次详情补上
     try {
       const ids = songs
@@ -750,13 +750,14 @@ function normalizeName(name) {
 
 const VARIANT_WORDS = /(dj|remix|live|现场|伴奏|纯音乐|钢琴|吉他|cover|翻唱|八音盒|铃声|片段|铃声版)/i;
 
-function pickMatch(list, track) {
+function pickMatch(list, track, excludeId) {
   if (!list || !list.length) return null;
   const name = normalizeName(track.name);
   const artists = track.artists.map((item) => normalizeName(item.name)).filter(Boolean);
   let best = null;
   let bestScore = -1;
   for (const item of list) {
+    if (excludeId && item.id === excludeId) continue;
     const itemName = normalizeName(item.name);
     if (!itemName || !name) continue;
     const itemArtists = item.artists.map((a) => normalizeName(a.name)).join("");
@@ -773,11 +774,16 @@ function pickMatch(list, track) {
     if (VARIANT_WORDS.test(String(item.name))) nameScore -= 3;
 
     let score = nameScore * 10 + 5;
-    if (track.duration > 0 && item.duration > 0) {
-      const diff = Math.abs(track.duration - item.duration) / 1000;
-      if (diff <= 10) score += 4;
-      else if (diff <= 30) score += 1;
-      else score -= 2;
+    if (track.duration > 60000) {
+      if (!item.duration) {
+        score -= 3;
+      } else {
+        const diff = Math.abs(track.duration - item.duration) / 1000;
+        if (diff <= 10) score += 6;
+        else if (diff <= 30) score += 3;
+        else if (diff <= 60) score -= 3;
+        else score -= 20; // 时长差太多，多半是铃声/片段，直接出局
+      }
     }
     if (score > bestScore) {
       bestScore = score;
@@ -797,38 +803,49 @@ async function streamElsewhere(except, track, quality) {
   if (!track) return null;
   const term = (track.name + " " + track.artists.map((item) => item.name).join(" ")).trim();
   if (!term) return null;
-  const sources = ["qq", "kg", "wy"].filter((source) => source !== except);
-  // 并行搜索，缩短等待
+  const sources = ["qq", "kg", "wy"];
+  const failedId = track.id;
+  // 并行搜索（同源再搜一次是为了找同名的其他版本），缩短等待
   const found = await Promise.all(
     sources.map(async (source) => {
       try {
-        const list = await searchBySource(source, term);
-        return { source, hit: pickMatch(list, track) };
+        const list = source === "wy" ? await wySearch(term, 0, true) : await searchBySource(source, term);
+        return { source, hit: pickMatch(list, track, failedId) };
       } catch (error) {
         return null;
       }
     }),
   );
-  for (const item of found) {
-    if (!item || !item.hit) continue;
-    try {
-      return await streamFrom(item.source, String(item.hit.id).slice(item.source.length + 1), quality, true);
-    } catch (error) {
-      // 换下一个源
-    }
-  }
+  const usable = found.filter((item) => item && item.hit);
+  if (!usable.length) return null;
+  // 多个候选并行试流，取最快成功的那个
+  const attempts = usable.map((item) =>
+    streamFrom(item.source, String(item.hit.id).slice(item.source.length + 1), quality, true).catch(() => null),
+  );
+  const results = await Promise.all(attempts);
+  for (const result of results) if (result && result.url) return result;
   return null;
 }
+
+const streamCache = new Map();
+const STREAM_TTL = 8 * 60 * 1000;
 
 export async function stream({ id, quality }) {
   const parsed = splitId(id);
   if (!parsed.id) throw fail("unavailable", "这首歌没有可用的播放地址");
+  const cached = streamCache.get(id);
+  if (cached && Date.now() - cached.at < STREAM_TTL) return cached.value;
   try {
-    return await streamFrom(parsed.source, parsed.id, quality);
+    const value = await streamFrom(parsed.source, parsed.id, quality);
+    streamCache.set(id, { value, at: Date.now() });
+    return value;
   } catch (error) {
     if (error && error.code && error.code !== "unavailable") throw error;
     const fallback = await streamElsewhere(parsed.source, trackBy(id) || knownTracks.get(id), quality);
-    if (fallback) return fallback;
+    if (fallback) {
+      streamCache.set(id, { value: fallback, at: Date.now() });
+      return fallback;
+    }
     throw fail("unavailable", "这首歌只有会员或试听版本，点列表里其他版本（翻唱 / Live）试试");
   }
 }
